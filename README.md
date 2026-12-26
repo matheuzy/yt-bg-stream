@@ -93,7 +93,7 @@ Folia for Windows and [yt-dlp](https://github.com/yt-dlp/yt-dlp). Run `winget in
 | --- | --- |
 | YouTube (yt-dlp, i.ytimg.com) | 歌名、歌手用于搜索；视频 ID / Song title and artist for the search; video IDs |
 | sponsor.ajay.app | 仅在音频同步失败时发送视频 ID / Video ID, only when audio sync fails |
-| 你填写的 AI 地址 / The AI address you set | 仅在填写密钥且其他方式失败时：歌名、歌词前几行、字幕前几行 / Only with a key set and when all else fails: title, first lyric and subtitle lines |
+| 你填写的 AI 地址 / The AI address you set | 仅在填写密钥、显式授权当前地址（非回环地址仅允许 HTTPS）且其他方式失败时：歌名、歌词前几行、字幕前几行；更换地址后自动暂停直至重新授权 / Only when a key is set, explicitly authorized for the current endpoint (HTTPS required for non-loopback), and all else fails: title, first lyric and subtitle lines; changing the URL pauses fallback until re-authorized |
 
 - 分析用的音频通过管道在内存中解码（仅在极少数容器需要时才使用缓存目录中的临时文件并在解码后立即删除）。视频缓存在模组的缓存目录，最多 12 个文件、约 1.5 GB。
   Audio used for analysis is decoded in memory via pipes (falling back to a temporary file deleted right after decoding only when required by a container). Videos are cached in the mod's cache folder, up to 12 files or about 1.5 GB.

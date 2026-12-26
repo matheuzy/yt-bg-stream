@@ -1,8 +1,8 @@
 // O Folia so troca o client.mjs ao recarregar; os outros ficam na memoria. A versao no
 // endereco (igual a do mod.json) evita misturar arquivos novos com antigos.
-import { createUi, formatSeconds } from './ui.mjs?v=2.2.0';
-import { offsetAt, alignBySubtitles, correction } from './sync.mjs?v=2.2.0';
-import { LANGUAGES, resolveLanguage, translator } from './i18n.mjs?v=2.2.0';
+import { createUi, formatSeconds } from './ui.mjs?v=2.2.1';
+import { offsetAt, alignBySubtitles, correction, normalizeAiEndpoint, canUseAiFallback } from './sync.mjs?v=2.2.1';
+import { LANGUAGES, resolveLanguage, translator } from './i18n.mjs?v=2.2.1';
 
 const MODES = ['mv', 'perf', 'studio', 'live', 'vis', 'off'];
 const QUALITIES = ['auto', 'max', '1440', '1080', '720', '480'];
@@ -15,6 +15,137 @@ export default function activate(folium) {
   let lang = '';
   let t = null;
   let lastWantedHeight = 0;
+  let lastAiEndpoint = '';
+  let lastAiApproved = false;
+  let aiInitialized = false;
+  let aiSyncingFlag = false;
+  let aiBindSeq = 0;
+  let pendingAiBind = Promise.resolve();
+
+  const read = (key, fallback) => localStorage.getItem('yt-bg-' + key) ?? fallback;
+  const write = (key, value) => {
+    if (value === null || value === '') localStorage.removeItem('yt-bg-' + key);
+    else localStorage.setItem('yt-bg-' + key, String(value));
+  };
+
+  function readAiBinding() {
+    try {
+      const raw = read('ai-binding', '');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.endpoint !== 'string') return null;
+      return { endpoint: parsed.endpoint, keyHash: typeof parsed.keyHash === 'string' ? parsed.keyHash : '' };
+    } catch (_) {
+      return null;
+    }
+  }
+  function saveAiBinding(binding) {
+    if (!binding || !binding.endpoint) write('ai-binding', null);
+    else write('ai-binding', JSON.stringify({ endpoint: binding.endpoint, keyHash: binding.keyHash || '' }));
+  }
+  async function hashKey(secret) {
+    const text = String(secret || '');
+    if (!text) return '';
+    try {
+      const data = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest('SHA-256', data);
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (_) {
+      // Fallback deterministico caso subtle nao esteja disponivel em algum ambiente de teste.
+      let h1 = 0x811c9dc5;
+      let h2 = 0x01000193;
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+      }
+      return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+    }
+  }
+  function setAiApproved(next) {
+    aiSyncingFlag = true;
+    try { section && section.settings && section.settings.set({ aiApproved: Boolean(next) }); } catch (_) {}
+    aiSyncingFlag = false;
+    lastAiApproved = Boolean(next);
+  }
+  function bindCurrentAiTarget(endpointUrl) {
+    const seq = ++aiBindSeq;
+    const p = (async () => {
+      let keyHash = '';
+      try {
+        const apiKey = (await folium.secrets.get('apiKey')) || '';
+        keyHash = await hashKey(apiKey);
+      } catch (_) {}
+      if (stopped || seq !== aiBindSeq || lastAiEndpoint !== endpointUrl || !lastAiApproved) return;
+      saveAiBinding({ endpoint: endpointUrl, keyHash });
+    })();
+    pendingAiBind = p.catch(() => {});
+    return p;
+  }
+  function reconcileAiAuthorization(isUserChange) {
+    if (aiSyncingFlag) return;
+    const vals = settings();
+    const norm = normalizeAiEndpoint(vals.baseUrl, AI_URL);
+    const curEndpoint = norm.ok ? norm.baseUrl : '';
+    const approved = Boolean(vals.aiApproved);
+    const binding = readAiBinding();
+
+    if (!aiInitialized) {
+      aiInitialized = true;
+      lastAiEndpoint = curEndpoint;
+      lastAiApproved = approved;
+      // Na inicializacao nunca aprova automaticamente um novo destino: exige coincidir com o vinculo salvo.
+      if (approved && (!norm.ok || !binding || binding.endpoint !== curEndpoint)) {
+        aiBindSeq++;
+        saveAiBinding(null);
+        setAiApproved(false);
+      }
+      return;
+    }
+
+    const endpointChanged = curEndpoint !== lastAiEndpoint;
+    lastAiEndpoint = curEndpoint;
+
+    // Ao trocar o endereco da API, limpa o vinculo anterior e pausa o fallback de IA ate nova autorizacao explicita.
+    if (endpointChanged) {
+      aiBindSeq++;
+      saveAiBinding(null);
+      if (approved) {
+        setAiApproved(false);
+        try { folium.ui.toast(t('aiPausedToast'), { durationMs: 3200 }); } catch (_) {}
+      } else {
+        lastAiApproved = false;
+      }
+      return;
+    }
+
+    // Rejeita autorizacao para URL invalida ou HTTP nao-loopback.
+    if (approved && !norm.ok) {
+      aiBindSeq++;
+      saveAiBinding(null);
+      setAiApproved(false);
+      if (isUserChange) {
+        try { folium.ui.toast(t('aiHttpsToast'), { durationMs: 3200 }); } catch (_) {}
+      }
+      return;
+    }
+
+    // Usuario autorizou explicitamente (false -> true) o endereco atual: vincula a chave a este destino.
+    if (isUserChange && approved && !lastAiApproved && norm.ok) {
+      lastAiApproved = true;
+      bindCurrentAiTarget(curEndpoint);
+      return;
+    }
+
+    if (!approved && lastAiApproved) {
+      aiBindSeq++;
+      lastAiApproved = false;
+      saveAiBinding(null);
+      return;
+    }
+
+    lastAiApproved = approved;
+  }
 
   const settings = () => (section && section.settings && section.settings.get()) || {};
   function readLanguage() {
@@ -60,15 +191,23 @@ export default function activate(folium) {
           },
           { key: 'baseUrl', type: 'text', label: label(t('setUrl')), defaultValue: AI_URL, placeholder: AI_URL },
           { key: 'model', type: 'text', label: label(t('setModel')), defaultValue: AI_MODEL, placeholder: AI_MODEL },
-          { key: 'apiKey', type: 'secret', label: label(t('setKey')) }
+          { key: 'apiKey', type: 'secret', label: label(t('setKey')) },
+          {
+            key: 'aiApproved',
+            type: 'boolean',
+            label: label(t('setAiApprove')),
+            description: label(t('setAiApproveDesc')),
+            defaultValue: false
+          }
         ]
       });
-      offSection = section.settings.onChange(onSettings);
+      offSection = section.settings.onChange(() => onSettings(true));
     } catch (_) {}
   }
-  function onSettings() {
+  function onSettings(isUserChange = false) {
     const before = lang;
     readLanguage();
+    reconcileAiAuthorization(isUserChange);
     const nextHeight = wantedHeight();
     if (lastWantedHeight && nextHeight !== lastWantedHeight && video && mode !== 'off') {
       lastWantedHeight = nextHeight;
@@ -86,12 +225,6 @@ export default function activate(folium) {
       rebuilds.forEach((fn) => fn());
     }, 0);
   }
-
-  const read = (key, fallback) => localStorage.getItem('yt-bg-' + key) ?? fallback;
-  const write = (key, value) => {
-    if (value === null || value === '') localStorage.removeItem('yt-bg-' + key);
-    else localStorage.setItem('yt-bg-' + key, String(value));
-  };
 
   let mode = read('mode', 'mv');
   if (!MODES.includes(mode)) mode = 'mv';
@@ -328,10 +461,29 @@ export default function activate(folium) {
 
   async function askAi(lines, cues) {
     try {
+      await pendingAiBind;
+      const vals = settings();
+      const endpoint = normalizeAiEndpoint(vals.baseUrl, AI_URL);
+      if (!endpoint.ok) return null;
+
       const apiKey = (await folium.secrets.get('apiKey')) || '';
       if (!apiKey) return null;
-      const vals = settings();
-      const baseUrl = String(vals.baseUrl || AI_URL).trim().replace(/\/+$/, '');
+
+      const keyHash = await hashKey(apiKey);
+      const binding = readAiBinding();
+      if (!canUseAiFallback({ approved: Boolean(vals.aiApproved), endpoint, binding, keyHash })) {
+        // Se o endereco mudou fora do evento onChange (ex.: antes de abrir o app), pausa o toggle tambem.
+        if (vals.aiApproved && (!binding || binding.endpoint !== endpoint.baseUrl)) {
+          setAiApproved(false);
+        }
+        return null;
+      }
+
+      // Se o usuario autorizou o endereco antes de colar a chave pela primeira vez, fixa o hash agora.
+      if (!binding.keyHash) {
+        saveAiBinding({ endpoint: endpoint.baseUrl, keyHash });
+      }
+
       const model = String(vals.model || AI_MODEL).trim();
       const sysPrompt = 'You synchronize a studio music track with a YouTube MV. Return ONLY a JSON object: {"offset": number}. "offset" is (YouTube video timestamp minus studio audio timestamp) in seconds. If the MV has a 12.5s intro before the song starts, offset is 12.5.';
       const userPrompt = [
@@ -341,7 +493,7 @@ export default function activate(folium) {
         'Studio Lyrics Timestamps:\n' + lines.slice(0, 12).map((l) => l.sec + 's: ' + l.text + (l.trans ? ' (' + l.trans + ')' : '')).join('\n'),
         'YouTube Subtitles Timestamps:\n' + cues.slice(0, 16).map((c) => c.sec + 's: ' + c.text).join('\n')
       ].join('\n\n');
-      const resp = await folium.net.fetch(baseUrl + '/chat/completions', {
+      const resp = await folium.net.fetch(endpoint.requestUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
         body: JSON.stringify({

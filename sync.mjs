@@ -56,3 +56,37 @@ export function correction(diff, correcting, canSeek) {
   }
   return { seek: false, rate: 1 };
 }
+
+// Normaliza e valida o endereco da API de IA: fora de回环 (localhost/127.0.0.1/::1), exige HTTPS.
+export function normalizeAiEndpoint(rawBaseUrl, fallbackUrl) {
+  const text = String(rawBaseUrl || fallbackUrl || '').trim();
+  if (!text) return { ok: false, reason: 'empty' };
+  let u;
+  try {
+    u = new URL(text);
+  } catch (_) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return { ok: false, reason: 'invalid' };
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback)) {
+    return { ok: false, reason: 'https-required' };
+  }
+  const cleanPath = u.pathname.replace(/\/+$/, '');
+  const baseUrl = u.origin.toLowerCase() + cleanPath;
+  const requestUrl = /\/chat\/completions$/i.test(cleanPath) ? baseUrl : baseUrl + '/chat/completions';
+  return { ok: true, baseUrl, origin: u.origin.toLowerCase(), requestUrl, isLoopback };
+}
+
+// Avalia se o fallback por IA pode enviar a chave para o endpoint atual sem risco de vazar credencial antiga.
+export function canUseAiFallback({ approved, endpoint, binding, keyHash }) {
+  if (!approved || !endpoint || !endpoint.ok || !keyHash) return false;
+  if (!binding || typeof binding !== 'object') return false;
+  if (binding.endpoint !== endpoint.baseUrl) return false;
+  if (binding.keyHash && binding.keyHash !== keyHash) return false;
+  return true;
+}

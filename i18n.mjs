@@ -28,6 +28,28 @@ export const TEXTS = {
   setUrl: ['Endereço da API', 'API base URL', 'API 기본 URL', 'API 地址', 'API のベース URL'],
   setModel: ['Modelo', 'Model', '모델', '模型', 'モデル'],
   setKey: ['Chave da API', 'API key', 'API 키', 'API 密钥', 'API キー'],
+  setAiApprove: ['Autorizar IA neste endereço', 'Authorize AI for this URL', '이 주소에서 AI 사용 허용', '授权在此地址使用 AI', 'このアドレスでの AI 利用を許可'],
+  setAiApproveDesc: [
+    'Vincula a chave salva ao endereço acima. Ao trocar de endereço, a IA pausa até você autorizar de novo. Fora de localhost, só HTTPS é permitido.',
+    'Binds the saved key to the URL above. Changing the URL pauses AI fallback until you re-approve it. Non-loopback URLs require HTTPS.',
+    '저장된 키를 위 주소에 연결합니다. 주소를 바꾸면 다시 허용할 때까지 AI 싱크가 일시 중지됩니다. 로컬 외 주소는 HTTPS만 허용됩니다.',
+    '将已保存的密钥绑定到上方地址。更改地址后会自动暂停 AI 回退，直到重新授权。非回环地址仅允许 HTTPS。',
+    '保存済みのキーを上のアドレスに紐づけます。アドレスを変更すると再許可するまで AI 補助同期を一時停止します。ローカル以外は HTTPS のみ許可されます。'
+  ],
+  aiPausedToast: [
+    'Endereço da IA alterado: fallback por IA pausado até você autorizar o novo destino.',
+    'AI URL changed: AI fallback paused until you authorize the new endpoint.',
+    'AI 주소가 변경되었습니다. 새 대상을 허용할 때까지 AI 싱크가 일시 중지됩니다.',
+    'AI 地址已更改：已暂停 AI 回退，请重新授权新地址后再启用。',
+    'AI アドレスが変更されました。新しい宛先を許可するまで AI 補助同期を一時停止します。'
+  ],
+  aiHttpsToast: [
+    'Endereço da IA inválido: use HTTPS (HTTP só é permitido em localhost/127.0.0.1).',
+    'Invalid AI URL: use HTTPS (HTTP is only allowed for localhost/127.0.0.1).',
+    '잘못된 AI 주소입니다. HTTPS를 사용하세요(HTTP는 localhost/127.0.0.1만 허용).',
+    'AI 地址无效：非回环地址仅允许 HTTPS（HTTP 仅限 localhost/127.0.0.1）。',
+    '無効な AI アドレスです。HTTPS を使用してください（HTTP は localhost/127.0.0.1 のみ許可）。'
+  ],
 
   // Tipos de video
   mv: ['MV', 'MV', 'MV', 'MV', 'MV'],
