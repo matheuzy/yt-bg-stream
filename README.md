@@ -95,9 +95,10 @@ Folia for Windows and [yt-dlp](https://github.com/yt-dlp/yt-dlp). Run `winget in
 | sponsor.ajay.app | 仅在音频同步失败时发送视频 ID / Video ID, only when audio sync fails |
 | 你填写的 AI 地址 / The AI address you set | 仅在填写密钥且其他方式失败时：歌名、歌词前几行、字幕前几行 / Only with a key set and when all else fails: title, first lyric and subtitle lines |
 
-- 分析用的音频是临时文件，用完即删。视频缓存在模组的缓存目录，最多 12 个文件、约 1.5 GB。
-  Audio used for analysis is temporary and deleted right after. Videos are cached in the mod's cache folder, up to 12 files or about 1.5 GB.
-- 本地服务只监听 `127.0.0.1:49281`。The local service only listens on `127.0.0.1:49281`.
+- 分析用的音频通过管道在内存中解码（仅在极少数容器需要时才使用缓存目录中的临时文件并在解码后立即删除）。视频缓存在模组的缓存目录，最多 12 个文件、约 1.5 GB。
+  Audio used for analysis is decoded in memory via pipes (falling back to a temporary file deleted right after decoding only when required by a container). Videos are cached in the mod's cache folder, up to 12 files or about 1.5 GB.
+- 所有控制请求都通过宿主 RPC 处理；本地媒体服务只监听 `127.0.0.1` 随机端口，禁用通配 CORS，限制允许的来源，并在启动时生成随机凭据，每次播放只签发对应令牌，未授权请求不会启动进程、联网或写缓存。
+  All control requests use host RPC. The local media server only listens on an ephemeral `127.0.0.1` port with no wildcard CORS, restricts allowed origins, generates a random per-launch credential, and issues per-media tokens so unauthorized requests cannot spawn processes, access the network, or write to cache.
 
 ## 版权与致谢 / Credits
 

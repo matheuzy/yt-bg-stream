@@ -37,12 +37,22 @@ export function alignBySubtitles(lines, cues) {
   return Math.round(best[Math.floor(best.length / 2)] * 10) / 10;
 }
 
+// Degraus discretos de velocidade: evita alterar playbackRate a cada tick (causa engasgos no decodificador).
+function quantizedDelta(size) {
+  if (size >= 0.6) return 0.2;
+  if (size >= 0.35) return 0.12;
+  if (size >= 0.2) return 0.08;
+  return 0.04;
+}
+
 // O que fazer com o video agora: pular, acelerar/frear de leve ou nada.
 // Logo depois de um pulo (canSeek = false) o resto do erro sai so na velocidade.
 export function correction(diff, correcting, canSeek) {
   const size = Math.abs(diff);
-  if (size > 1.2 && canSeek) return { seek: true, rate: 1 };
-  // Folga de 0,1 s e mudancas pequenas de velocidade: corrigir sem parar e o que se ve como tranco.
-  if (size > (correcting ? 0.03 : 0.1)) return { seek: false, rate: 1 + Math.sign(diff) * Math.max(0.04, Math.min(0.25, size * 0.5)) };
+  if (size > 1.35 && canSeek) return { seek: true, rate: 1 };
+  // Zona morta com histerese: entra acima de 0,16 s e volta para 1x abaixo de 0,05 s.
+  if (size > (correcting ? 0.05 : 0.16)) {
+    return { seek: false, rate: 1 + Math.sign(diff) * quantizedDelta(size) };
+  }
   return { seek: false, rate: 1 };
 }

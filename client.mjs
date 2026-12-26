@@ -1,10 +1,9 @@
 // O Folia so troca o client.mjs ao recarregar; os outros ficam na memoria. A versao no
 // endereco (igual a do mod.json) evita misturar arquivos novos com antigos.
-import { createUi, formatSeconds } from './ui.mjs?v=2.1.2';
-import { offsetAt, alignBySubtitles, correction } from './sync.mjs?v=2.1.2';
-import { LANGUAGES, resolveLanguage, translator } from './i18n.mjs?v=2.1.2';
+import { createUi, formatSeconds } from './ui.mjs?v=2.2.0';
+import { offsetAt, alignBySubtitles, correction } from './sync.mjs?v=2.2.0';
+import { LANGUAGES, resolveLanguage, translator } from './i18n.mjs?v=2.2.0';
 
-const BASE = 'http://127.0.0.1:49281';
 const MODES = ['mv', 'perf', 'studio', 'live', 'vis', 'off'];
 const QUALITIES = ['auto', 'max', '1440', '1080', '720', '480'];
 const AI_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
@@ -15,6 +14,7 @@ export default function activate(folium) {
   let offSection = null;
   let lang = '';
   let t = null;
+  let lastWantedHeight = 0;
 
   const settings = () => (section && section.settings && section.settings.get()) || {};
   function readLanguage() {
@@ -23,13 +23,14 @@ export default function activate(folium) {
   }
   const qualityLabel = (q) => (q === 'auto' ? t('qAuto') : q === 'max' ? t('qMax') : q + 'p');
   const quality = () => (QUALITIES.includes(settings().quality) ? settings().quality : 'auto');
-  // Automatico: a menor resolucao que preenche a tela. Mais que isso so pesa.
+  // Automatico: acompanha a janela ate 1080p para manter decodificacao suave; 1440p e 4K ficam selecionaveis.
   function wantedHeight() {
     const q = quality();
     if (q === 'max') return 2160;
     if (q !== 'auto') return Number(q);
-    const screenHeight = Math.min(screen.width, screen.height) * (window.devicePixelRatio || 1);
-    return [1080, 1440].find((h) => h >= screenHeight - 8) || 2160;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const viewHeight = (window.innerHeight || screen.height || 1080) * dpr;
+    return viewHeight <= 760 ? 720 : 1080;
   }
   // O Folia mostra os rotulos no idioma dele; aqui vale o idioma escolhido no mod,
   // entao o mesmo texto vai em todas as chaves e a secao e refeita a cada troca.
@@ -68,7 +69,14 @@ export default function activate(folium) {
   function onSettings() {
     const before = lang;
     readLanguage();
-    refresh(); // a qualidade entra no endereco do video
+    const nextHeight = wantedHeight();
+    if (lastWantedHeight && nextHeight !== lastWantedHeight && video && mode !== 'off') {
+      lastWantedHeight = nextHeight;
+      switchQuality(token, nextHeight);
+    } else {
+      lastWantedHeight = nextHeight;
+      refresh();
+    }
     if (lang === before) return;
     // Fora do aviso do Folia, para nao trocar a secao enquanto ele a desenha.
     setTimeout(() => {
@@ -93,7 +101,7 @@ export default function activate(folium) {
 
   let song = null; // { key, title, artist, duration }
   let lyrics = [];
-  let video = null; // { id, title, channel, duration }
+  let video = null; // { id, title, channel, duration, thumbUrl }
   let candidates = [];
   let streamUrl = '';
   let phase = 'idle'; // idle | searching | syncing | ready | error
@@ -104,6 +112,7 @@ export default function activate(folium) {
   let fallbackData = null;
   let nudge = 0;
   let token = 0;
+  let serverGen = 0;
   let previousDuration = 0;
   let resetEngine = () => {};
   let activeVideoEl = null;
@@ -129,13 +138,33 @@ export default function activate(folium) {
   };
   const songKey = (s) => (s.id ? (s.source || 'local') + ':' + s.id : s.title + '|' + (s.artist || '')).toLowerCase();
 
-  // ---- Backend ------------------------------------------------------------
-  function params(extra) {
-    return new URLSearchParams({ title: song.title, artist: song.artist, dur: song.duration, mode, q: wantedHeight(), ...extra });
+  // ---- Backend via RPC do host (sem rotas de controle em HTTP) ------------
+  function clientMeta() {
+    return {
+      origin: typeof window !== 'undefined' && window.location ? String(window.location.origin || '') : '',
+      protocol: typeof window !== 'undefined' && window.location ? String(window.location.protocol || '') : ''
+    };
   }
-  async function call(route, extra) {
-    const res = await fetch(BASE + route + '?' + params(extra));
-    return res.json();
+  async function rpc(method, payload) {
+    if (!folium || !folium.rpc || typeof folium.rpc.call !== 'function') {
+      throw new Error('rpc-unavailable');
+    }
+    return folium.rpc.call(method, { ...clientMeta(), ...payload });
+  }
+  function cancelBackend() {
+    if (folium && folium.rpc && typeof folium.rpc.call === 'function') {
+      folium.rpc.call('cancel', {}).catch(() => {});
+    }
+  }
+
+  async function switchQuality(mine, height) {
+    if (!video) return;
+    try {
+      const data = await rpc('prepareStream', { v: video.id, q: height });
+      if (mine !== token || !data || !data.ok || !data.streamUrl) return;
+      streamUrl = data.streamUrl;
+      refresh();
+    } catch (_) {}
   }
 
   // A duracao chega um pouco depois da troca de faixa; ela e essencial para achar o video certo.
@@ -172,9 +201,13 @@ export default function activate(folium) {
     fallbackData = null;
     errorText = '';
     nudge = 0;
+    serverGen = 0;
     sync = { source: '', match: 0, segments: [] };
     phase = 'idle';
-    if (!song || mode === 'off') return refresh();
+    if (!song || mode === 'off') {
+      cancelBackend();
+      return refresh();
+    }
 
     phase = 'searching';
     refresh();
@@ -186,18 +219,32 @@ export default function activate(folium) {
     }
     try {
       const picked = read(pickKey(), '');
-      const data = await call('/resolve', picked ? { v: picked } : {});
-      if (mine !== token) return;
-      candidates = data.candidates || [];
-      if (!data.ok || !data.video) {
-        return fail(data.ok ? 'errUpdated' : explain(data.error));
+      const data = await rpc('resolve', {
+        title: song.title,
+        artist: song.artist,
+        duration: song.duration,
+        mode,
+        q: wantedHeight(),
+        ...(picked && { v: picked })
+      });
+      if (mine !== token || (data && data.aborted)) return;
+      candidates = (data && data.candidates) || [];
+      if (!data || !data.ok || !data.video) {
+        return fail(data && data.ok ? 'errUpdated' : explain(data && data.error));
       }
       video = data.video;
       streamUrl = data.streamUrl;
-      phase = 'syncing';
+      serverGen = data.gen || 0;
       loadNudge();
+
+      // Sincronia ja salva no cache: aplica direto antes de exibir o video, sem salto inicial.
+      if (data.cachedSync && data.cachedSync.method === 'audio') {
+        return applySync('audio', data.cachedSync.segments, data.cachedSync.match);
+      }
+
+      phase = 'syncing';
       refresh();
-      await runSync(mine, Boolean(picked));
+      await runSync(mine, Boolean(picked), false);
     } catch (_) {
       if (mine !== token) return;
       fail('errLocal');
@@ -208,23 +255,38 @@ export default function activate(folium) {
   function applySync(source, segments, match) {
     sync = { source, segments, match: match || 0 };
     phase = 'ready';
-    resetEngine();
     refresh();
+    resetEngine();
   }
 
   async function runSync(mine, forced, fresh) {
-    const data = await call('/sync', { v: video.id, ...(forced && { forced: '1' }), ...(fresh && { fresh: '1' }) }).catch(() => ({}));
-    if (mine !== token) return;
-    if (data.method === 'audio') {
+    const data = await rpc('sync', {
+      title: song.title,
+      artist: song.artist,
+      duration: song.duration,
+      mode,
+      q: wantedHeight(),
+      v: video.id,
+      forced: Boolean(forced),
+      fresh: Boolean(fresh),
+      gen: serverGen
+    }).catch(() => ({}));
+    if (mine !== token || (data && data.aborted)) return;
+    if (data && data.method === 'audio') {
       if (data.videoId !== video.id) {
-        // O audio provou que era outro video: troca pelo que bate.
-        const other = await call('/resolve', { v: data.videoId }).catch(() => ({}));
-        if (mine !== token) return;
-        if (other.ok) {
-          video = other.video;
-          streamUrl = other.streamUrl;
+        if (data.switched && data.switched.video && data.switched.streamUrl) {
+          video = data.switched.video;
+          streamUrl = data.switched.streamUrl;
           loadNudge();
-        } else return applySync('none', []);
+        } else {
+          const other = await rpc('prepareStream', { v: data.videoId, q: wantedHeight() }).catch(() => ({}));
+          if (mine !== token) return;
+          if (other && other.ok) {
+            video = other.video;
+            streamUrl = other.streamUrl;
+            loadNudge();
+          } else return applySync('none', []);
+        }
       }
       return applySync('audio', data.segments, data.match);
     }
@@ -394,7 +456,7 @@ export default function activate(folium) {
     slot: 'player.stage.front',
     mount(container, ctx) {
       const el = document.createElement('video');
-      el.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0;transition:opacity .5s ease;';
+      el.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0;transition:opacity .5s ease;will-change:opacity;';
       el.muted = true;
       el.loop = true;
       el.playsInline = true;
@@ -402,34 +464,49 @@ export default function activate(folium) {
       container.appendChild(el);
       activeVideoEl = el;
 
-      const makeUi = () => createUi(container, { modes: MODES, qualities: QUALITIES, qualityLabel, thumbUrl: (id) => BASE + '/thumb?v=' + id, actions, t, lang });
+      const makeUi = () => createUi(container, { modes: MODES, qualities: QUALITIES, qualityLabel, actions, t, lang });
       let ui = makeUi();
       let mountedUrl = '';
       let correcting = false;
       let lastSeekAt = 0;
+      let lastRateAt = 0;
       let lastOffset = 0;
-      let seekLead = 0.3; // quanto o pulo costuma demorar; aprendido a cada pulo
+      let seekLead = 0.25; // quanto o pulo costuma demorar; aprendido a cada pulo
       let seekPending = false;
       let farSince = 0; // desde quando o video esta longe do ponto certo
       let drift = null; // erro suavizado, para nao reagir a cada tremida da posicao
       let shown = false;
       let retries = 0;
+      let lastBlend = '';
+      let lastOpacity = '';
+      let lastDaylight = null;
+      let lastAccent = '';
+      let lastPlayState = '';
 
-      const setRate = (rate) => {
+      const setRate = (rate, nowMs) => {
         const r = Math.round(rate * 100) / 100;
-        if (el.playbackRate !== r) el.playbackRate = r;
+        if (el.playbackRate === r) return;
+        // Evita trocar velocidade a todo instante enquanto corrige (reduz engasgos do decodificador).
+        const cur = el.playbackRate;
+        const changingActive = r !== 1 && cur !== 1 && Math.sign(r - 1) === Math.sign(cur - 1);
+        if (changingActive && nowMs - lastRateAt < 600) return;
+        lastRateAt = nowMs;
+        el.playbackRate = r;
       };
       const wanted = (position) => {
-        const t = position + offsetAt(sync.segments, position) + nudge;
-        return el.duration > 0 && t >= el.duration ? t % el.duration : t;
+        const tPos = position + offsetAt(sync.segments, position) + nudge;
+        return el.duration > 0 && tPos >= el.duration ? tPos % el.duration : tPos;
       };
 
       function step(force) {
-        if (!mountedUrl || el.readyState < 1) return;
+        if (!mountedUrl || el.readyState < 1 || document.hidden) return;
         const { position, state } = playback();
         const playing = state === 'playing';
-        if (!syncOn || typeof position !== 'number' || !Number.isFinite(position)) {
-          setRate(1);
+        const nowMs = performance.now();
+
+        // Enquanto ainda analisa o audio, toca suave em 1x sem ficar pulando para offset 0.
+        if (!syncOn || phase === 'syncing' || typeof position !== 'number' || !Number.isFinite(position)) {
+          setRate(1, nowMs);
           if (playing && el.paused) el.play().catch(() => {});
           if (!playing && !el.paused) el.pause();
           return;
@@ -438,40 +515,46 @@ export default function activate(folium) {
         const target = wanted(position);
         // A musica comeca antes do video: espera no primeiro quadro.
         if (target < 0) {
+          setRate(1, nowMs);
           if (!el.paused) el.pause();
           if (el.currentTime > 0.05 && !el.seeking) el.currentTime = 0;
           return;
         }
         if (!playing) {
+          setRate(1, nowMs);
           if (!el.paused) el.pause();
-          if (!el.seeking && Math.abs(target - el.currentTime) > 0.3) el.currentTime = target;
+          if (!el.seeking && Math.abs(target - el.currentTime) > 0.35) el.currentTime = target;
           return;
         }
         if (el.paused) el.play().catch(() => {});
         if (el.seeking) return;
 
+        // So ajusta velocidade ou pulos nao forcados quando ja ha quadro pronto (evita travar buffer).
+        if (!force && el.readyState < 2) return;
+
         const diff = target - el.currentTime;
-        const nowMs = performance.now();
-        // Corte do clipe editado: pula ja, sem esperar o intervalo minimo.
+        // Corte real do clipe editado (>0,5 s): pula ja; micro-deslizes ao vivo seguem pela velocidade.
         const offset = offsetAt(sync.segments, position);
-        if (offset !== lastOffset) force = true;
+        if (Math.abs(offset - lastOffset) > 0.5) force = true;
         lastOffset = offset;
+
         // A posicao que vem do player remoto as vezes da um salto e volta: so pula
         // de novo se o video continuar longe por meio segundo.
-        if (Math.abs(diff) <= 1.2) farSince = 0;
+        if (Math.abs(diff) <= 1.35) farSince = 0;
         else if (!farSince) farSince = nowMs;
         if (farSince && !force && nowMs - farSince < 500) return;
-        drift = drift === null || force || farSince ? diff : drift + (diff - drift) * 0.35;
-        const fix = correction(drift, correcting, force || nowMs - lastSeekAt > 2500);
+
+        drift = drift === null || force || farSince ? diff : drift + (diff - drift) * 0.25;
+        const fix = correction(drift, correcting, force || nowMs - lastSeekAt > 3000);
         if (fix.seek) {
           farSince = 0;
           drift = null;
           correcting = false;
-          setRate(1);
+          setRate(1, nowMs);
           // Trecho ja baixado pula na hora; so o que vem da rede precisa de folga.
           let ready = false;
           for (let i = 0; i < el.buffered.length; i++) {
-            if (target >= el.buffered.start(i) && target < el.buffered.end(i) - 0.5) ready = true;
+            if (target >= el.buffered.start(i) && target < el.buffered.end(i) - 0.5) { ready = true; break; }
           }
           lastSeekAt = nowMs;
           seekPending = !ready;
@@ -479,7 +562,7 @@ export default function activate(folium) {
           return;
         }
         correcting = fix.rate !== 1;
-        setRate(fix.rate);
+        setRate(fix.rate, nowMs);
       }
 
       // Depois de cada pulo, mede o atraso real e compensa no proximo.
@@ -494,17 +577,24 @@ export default function activate(folium) {
         const { position } = playback();
         if (typeof position === 'number') {
           const late = wanted(position) - el.currentTime;
-          if (Math.abs(late) < 5) seekLead = Math.min(1.5, Math.max(0, seekLead + late * 0.5));
+          if (Math.abs(late) < 5) seekLead = Math.min(1.5, Math.max(0, seekLead + late * 0.4));
         }
       };
       const onError = () => {
-        if (!mountedUrl || retries >= 2) return;
+        if (!mountedUrl || !video || retries >= 2) return;
         retries++;
-        const url = mountedUrl;
-        setTimeout(() => {
-          if (mountedUrl !== url) return;
-          el.src = url + '&r=' + Date.now();
-          el.load();
+        const failedId = video.id;
+        const mine = token;
+        setTimeout(async () => {
+          if (stopped || mine !== token || !video || video.id !== failedId) return;
+          try {
+            const refreshed = await rpc('prepareStream', { v: failedId, q: wantedHeight(), fresh: true });
+            if (stopped || mine !== token || !refreshed || !refreshed.ok || !refreshed.streamUrl) return;
+            streamUrl = refreshed.streamUrl;
+            mountedUrl = streamUrl;
+            el.src = streamUrl;
+            el.load();
+          } catch (_) {}
         }, 1200 * retries);
       };
       el.addEventListener('playing', onPlaying);
@@ -512,41 +602,66 @@ export default function activate(folium) {
       el.addEventListener('loadedmetadata', () => step(true));
 
       function theme() {
-        try { return ctx.getTheme(); } catch (_) { return {}; }
+        try { return ctx.getTheme() || {}; } catch (_) { return {}; }
       }
       function paint() {
         const day = Boolean(theme().isDaylight);
         // "screen" some em fundo claro; nele o video entra normal. Com "screen", escurecer
         // e o mesmo que baixar a opacidade, e sai bem mais barato que um filtro em tela cheia.
-        el.style.mixBlendMode = day ? 'normal' : 'screen';
-        el.style.opacity = mountedUrl && shown ? String(day ? opacity : opacity * 0.85) : '0';
+        const nextBlend = day ? 'normal' : 'screen';
+        const nextOpacity = mountedUrl && shown ? String(day ? opacity : opacity * 0.85) : '0';
+        if (nextBlend !== lastBlend) { lastBlend = nextBlend; el.style.mixBlendMode = nextBlend; }
+        if (nextOpacity !== lastOpacity) { lastOpacity = nextOpacity; el.style.opacity = nextOpacity; }
       }
 
       const render = () => {
-        const next = mode === 'off' || !streamUrl ? '' : streamUrl + '&q=' + wantedHeight();
+        const next = mode === 'off' || !streamUrl ? '' : streamUrl;
         if (next !== mountedUrl) {
           mountedUrl = next;
           shown = false;
           retries = 0;
           correcting = false;
+          drift = null;
+          farSince = 0;
           lastSeekAt = 0;
+          lastOffset = 0;
           if (next) el.src = next;
           else { el.pause(); el.removeAttribute('src'); el.load(); }
         }
         paint();
         const look = theme();
+        lastDaylight = Boolean(look.isDaylight);
+        lastAccent = look.accentColor || '#fff';
         ui.render({
           ...describe(), mode, hidden, syncOn, nudge, opacity, video, candidates,
           quality: quality(), resolution: shown ? Math.min(el.videoWidth, el.videoHeight) : 0,
           picked: Boolean(song && read(pickKey(), '')),
-          daylight: Boolean(look.isDaylight), accent: look.accentColor || '#fff'
+          daylight: lastDaylight, accent: lastAccent
         });
       };
 
-      resetEngine = () => { lastSeekAt = 0; step(true); };
-      const timer = setInterval(() => step(false), 200);
+      resetEngine = () => {
+        lastSeekAt = 0;
+        drift = null;
+        farSince = 0;
+        step(true);
+      };
+      const timer = setInterval(() => step(false), 250);
       let unsubscribe = null;
-      try { unsubscribe = ctx.subscribe(() => { render(); step(false); }); } catch (_) {}
+      // Nao dispara render()/step() em todo tick de tempo do host; so reage a mudanca de tema ou play/pause.
+      try {
+        unsubscribe = ctx.subscribe(() => {
+          const look = theme();
+          const day = Boolean(look.isDaylight);
+          const acc = look.accentColor || '#fff';
+          if (day !== lastDaylight || acc !== lastAccent) render();
+          const curState = String(playback().state || '');
+          if (curState !== lastPlayState) {
+            lastPlayState = curState;
+            step(false);
+          }
+        });
+      } catch (_) {}
       const rebuild = () => { ui.destroy(); ui = makeUi(); render(); ui.wake(); };
       views.add(render);
       rebuilds.add(rebuild);
@@ -604,6 +719,7 @@ export default function activate(folium) {
   return () => {
     token++;
     stopped = true;
+    cancelBackend();
     if (offSection) offSection();
     clearTimeout(boot);
     window.removeEventListener('keydown', onKey);

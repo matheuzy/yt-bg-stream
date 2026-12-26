@@ -97,24 +97,28 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
-export function createUi(root, { modes, qualities, qualityLabel, thumbUrl, actions, t, lang }) {
+export function createUi(root, { modes, qualities, qualityLabel, actions, t, lang }) {
   const seconds = (sec) => formatSeconds(sec, lang);
   let open = false;
   let hover = false;
   let idleTimer = null;
+  let lastWakeAt = 0;
   let last = null;
   let listKey = '';
 
   const thumb = () => {
     const img = el('img', { class: 'thumb', alt: '' });
+    img.loading = 'lazy';
+    img.decoding = 'async';
     img.addEventListener('error', () => { img.style.visibility = 'hidden'; });
     img.addEventListener('load', () => { img.style.visibility = ''; });
     return img;
   };
-  const setThumb = (img, id) => {
-    if (img.dataset.id === (id || '')) return;
-    img.dataset.id = id || '';
-    if (id) img.src = thumbUrl(id);
+  const setThumb = (img, url) => {
+    const next = url || '';
+    if (img.dataset.src === next) return;
+    img.dataset.src = next;
+    if (next) img.src = next;
     else { img.removeAttribute('src'); img.style.visibility = 'hidden'; }
   };
 
@@ -201,32 +205,36 @@ export function createUi(root, { modes, qualities, qualityLabel, thumbUrl, actio
     dock.classList.toggle('open', open);
     pill.setAttribute('aria-expanded', String(open));
     if (open && last) render(last);
-    wake();
+    wake(true);
   }
-  function wake() {
-    clearTimeout(idleTimer);
+  function wake(force) {
     if (last && last.hidden) return;
+    const nowMs = performance.now();
+    if (!force && dock.classList.contains('show') && nowMs - lastWakeAt < 250) return;
+    lastWakeAt = nowMs;
+    clearTimeout(idleTimer);
     dock.classList.add('show');
     if (!open && !hover) idleTimer = setTimeout(() => dock.classList.remove('show'), 2800);
   }
+  const onMove = () => wake(false);
   const onOutside = (e) => { if (open && !e.composedPath().includes(dock)) setOpen(false); };
   const onKey = (e) => {
     if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false); }
   };
-  dock.addEventListener('mouseenter', () => { hover = true; wake(); });
-  dock.addEventListener('mouseleave', () => { hover = false; wake(); });
-  dock.addEventListener('focusin', wake);
-  window.addEventListener('mousemove', wake);
+  dock.addEventListener('mouseenter', () => { hover = true; wake(true); });
+  dock.addEventListener('mouseleave', () => { hover = false; wake(true); });
+  dock.addEventListener('focusin', () => wake(true));
+  window.addEventListener('mousemove', onMove, { passive: true });
   window.addEventListener('pointerdown', onOutside, true);
   window.addEventListener('keydown', onKey, true);
 
   function renderList(s) {
-    const key = s.candidates.map((c) => c.id).join() + '|' + (s.video ? s.video.id : '');
+    const key = s.candidates.map((c) => c.id + ':' + (c.thumbUrl || '')).join() + '|' + (s.video ? s.video.id : '');
     if (key === listKey) return;
     listKey = key;
     list.replaceChildren(...s.candidates.slice(0, 5).map((c) => {
       const img = thumb();
-      setThumb(img, c.id);
+      setThumb(img, c.thumbUrl);
       const item = el('button', { class: 'item', title: c.title, onclick: () => actions.pick(c.id) }, [
         img, el('div', { class: 'txt' }, [
           el('div', { class: 'ttl', textContent: c.title }),
@@ -238,17 +246,35 @@ export function createUi(root, { modes, qualities, qualityLabel, thumbUrl, actio
     }));
   }
 
+  let prevDockHidden = null;
+  let prevDay = null;
+  let prevAccent = '';
+  let prevDot = '';
+  let prevPillMode = '';
+  let prevPillOff = '';
+
   function render(s) {
     last = s;
-    dock.style.display = s.hidden ? 'none' : '';
-    restore.style.display = s.hidden ? '' : 'none';
-    dock.classList.toggle('day', s.daylight);
-    dock.style.setProperty('--accent', s.accent);
+    if (prevDockHidden !== s.hidden) {
+      prevDockHidden = s.hidden;
+      dock.style.display = s.hidden ? 'none' : '';
+      restore.style.display = s.hidden ? '' : 'none';
+    }
+    if (prevDay !== s.daylight) {
+      prevDay = s.daylight;
+      dock.classList.toggle('day', s.daylight);
+    }
+    if (prevAccent !== s.accent) {
+      prevAccent = s.accent;
+      dock.style.setProperty('--accent', s.accent);
+    }
 
     const off = s.mode === 'off';
-    dot.className = 'dot ' + s.tone;
-    pillMode.textContent = off ? t('isOff') : t(s.mode);
-    pillOffset.textContent = s.pillText;
+    const nextDot = 'dot ' + s.tone;
+    if (prevDot !== nextDot) { prevDot = nextDot; dot.className = nextDot; }
+    const nextMode = off ? t('isOff') : t(s.mode);
+    if (prevPillMode !== nextMode) { prevPillMode = nextMode; pillMode.textContent = nextMode; }
+    if (prevPillOff !== s.pillText) { prevPillOff = s.pillText; pillOffset.textContent = s.pillText; }
     if (!open) return;
 
     modeButtons.forEach((b, id) => b.setAttribute('aria-pressed', String(id === s.mode)));
@@ -259,7 +285,7 @@ export function createUi(root, { modes, qualities, qualityLabel, thumbUrl, actio
     quality.value = s.quality;
     nowTitle.textContent = s.video ? s.video.title : s.status;
     nowSub.textContent = s.video ? s.video.channel + ' · ' + formatLength(s.video.duration) + (s.resolution ? ' · ' + s.resolution + 'p' : '') : s.detail;
-    setThumb(nowThumb, s.video && s.video.id);
+    setThumb(nowThumb, s.video && s.video.thumbUrl);
     status.textContent = s.status;
     statusSub.textContent = s.detail;
     statusSub.title = s.detail;
@@ -275,10 +301,10 @@ export function createUi(root, { modes, qualities, qualityLabel, thumbUrl, actio
 
   return {
     render,
-    wake,
+    wake: () => wake(true),
     destroy() {
       clearTimeout(idleTimer);
-      window.removeEventListener('mousemove', wake);
+      window.removeEventListener('mousemove', onMove);
       window.removeEventListener('pointerdown', onOutside, true);
       window.removeEventListener('keydown', onKey, true);
       style.remove();
